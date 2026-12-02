@@ -1,6 +1,7 @@
 mod av_spliter;
 mod avio_reading;
 mod avio_writing;
+mod filter_graph_parse_error;
 mod frame_image_copy_to_buffer;
 mod image_dump;
 mod metadata;
