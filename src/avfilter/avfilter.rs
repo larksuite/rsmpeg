@@ -338,7 +338,7 @@ impl AVFilterGraph {
         // parameter will contain outputs of the newly created filters.
         //
         // So the function is designed to take immutable reference to the FilterGraph
-        unsafe {
+        let ret = unsafe {
             ffi::avfilter_graph_parse_ptr(
                 self.as_ptr() as _,
                 filter_spec.as_ptr(),
@@ -346,12 +346,12 @@ impl AVFilterGraph {
                 &mut outputs_new,
                 ptr::null_mut(),
             )
-        }
-        .upgrade()?;
+        };
 
-        // If no error, inputs and outputs pointer are dangling, manually erase
-        // them *without* dropping. Do this because we need to drop inputs and
-        // outputs on the error path, but don't drop them on normal path.
+        // FFmpeg takes over both lists, frees each node that it links, and
+        // writes back the nodes that stay open, on success and on error alike.
+        // So the old lists are dangling either way: erase them *without*
+        // dropping, and own the lists that FFmpeg wrote back.
         let _ = inputs.map(|x| x.into_raw());
         let _ = outputs.map(|x| x.into_raw());
 
@@ -362,6 +362,7 @@ impl AVFilterGraph {
         let new_outputs = outputs_new
             .upgrade()
             .map(|raw| unsafe { AVFilterInOut::from_raw(raw) });
+        ret.upgrade()?;
         Ok((new_inputs, new_outputs))
     }
 
