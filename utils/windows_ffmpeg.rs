@@ -70,6 +70,8 @@ fn main() -> Result<()> {
         // .arg("--enable-libx265")
         // To workaround `https://github.com/larksuite/rsmpeg/pull/98#issuecomment-1467511193`
         .arg("--disable-decoder=exr,phm")
+        // gfxcapture is C++, and the CI step that links libffmpeg.dll doesn't link libstdc++.
+        .arg("--disable-filter=gfxcapture")
         .arg("--disable-programs")
         .arg("--enable-nonfree")
         .arg("--arch=x86")
