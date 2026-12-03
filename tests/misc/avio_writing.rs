@@ -10,6 +10,7 @@ use rsmpeg::{
     avutil::{av_inv_q, AVFrame, AVMem},
     error::RsmpegError,
     ffi,
+    swscale::SwsContext,
 };
 use std::{
     ffi::CStr,
@@ -180,6 +181,28 @@ pub fn transcoding(input_file: &CStr, output_file: &CStr) -> Result<()> {
     let (mut output_format_context, mut encode_context) =
         open_output_file(output_file, &decode_context)?;
 
+    // The encoder can take another pixel format than the decoder outputs,
+    // such as h264_mf, which takes only nv12.
+    let mut sws_context = if decode_context.pix_fmt != encode_context.pix_fmt {
+        Some(
+            SwsContext::get_context(
+                decode_context.width,
+                decode_context.height,
+                decode_context.pix_fmt,
+                encode_context.width,
+                encode_context.height,
+                encode_context.pix_fmt,
+                ffi::SWS_FAST_BILINEAR,
+                None,
+                None,
+                None,
+            )
+            .context("Invalid swscontext parameter.")?,
+        )
+    } else {
+        None
+    };
+
     loop {
         let mut packet = match input_format_context.read_packet() {
             Ok(Some(x)) => x,
@@ -211,6 +234,16 @@ pub fn transcoding(input_file: &CStr, output_file: &CStr) -> Result<()> {
             };
 
             frame.set_pts(frame.best_effort_timestamp);
+            if let Some(sws_context) = &mut sws_context {
+                let mut converted_frame = AVFrame::new();
+                converted_frame.set_format(encode_context.pix_fmt);
+                converted_frame.set_width(encode_context.width);
+                converted_frame.set_height(encode_context.height);
+                converted_frame.alloc_buffer()?;
+                sws_context.scale_frame(&frame, 0, frame.height, &mut converted_frame)?;
+                converted_frame.set_pts(frame.pts);
+                frame = converted_frame;
+            }
             encode_write_frame(
                 Some(&frame),
                 &mut encode_context,
