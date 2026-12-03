@@ -88,7 +88,14 @@ fn open_output_file(
         .io_context(AVIOContextContainer::Custom(io_context))
         .build()?;
 
-    let encoder = AVCodec::find_encoder(ffi::AV_CODEC_ID_H264)
+    // A hardware encoder such as h264_d3d12va can't open without a device, so
+    // take the first H.264 encoder that runs without one.
+    let encoder = AVCodec::iterate()
+        .find(|codec| {
+            codec.id == ffi::AV_CODEC_ID_H264
+                && unsafe { ffi::av_codec_is_encoder(codec.as_ptr()) } != 0
+                && codec.capabilities & ffi::AV_CODEC_CAP_HARDWARE as i32 == 0
+        })
         .with_context(|| anyhow!("encoder({}) not found.", ffi::AV_CODEC_ID_H264))?;
 
     let mut encode_context = AVCodecContext::new(&encoder);
