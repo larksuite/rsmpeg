@@ -106,6 +106,7 @@ pub type SeekCallback = Box<dyn FnMut(&mut Vec<u8>, i64, i32) -> i64 + Send + 's
 
 pub struct Opaque {
     data: Vec<u8>,
+    read_buf: Vec<u8>,
     read_packet: Option<ReadPacketCallback>,
     write_packet: Option<WritePacketCallback>,
     seek: Option<SeekCallback>,
@@ -133,9 +134,29 @@ impl AVIOContextCustom {
             use std::os::raw::c_void;
             // Function is called when the function is given and opaque is not null.
             unsafe extern "C" fn read_c(opaque: *mut c_void, data: *mut u8, len: i32) -> i32 {
-                let buf = unsafe { slice::from_raw_parts_mut(data, len as usize) };
+                let Ok(buf_len) = usize::try_from(len) else {
+                    return ffi::AVERROR(ffi::EINVAL);
+                };
+                if buf_len > 0 && data.is_null() {
+                    return ffi::AVERROR(ffi::EINVAL);
+                }
                 let opaque = unsafe { (opaque as *mut Opaque).as_mut() }.unwrap();
-                opaque.read_packet.as_mut().unwrap()(&mut opaque.data, buf)
+                if opaque.read_buf.len() < buf_len {
+                    opaque.read_buf.resize(buf_len, 0);
+                }
+                // Stage reads in an initialized buffer and copy back only the
+                // reported length so FFmpeg's buffer is never read uninitialized,
+                // short reads do not repeatedly zero the tail, and cached bytes
+                // stay intact on EOF or error for backward seeks.
+                let buf = &mut opaque.read_buf[..buf_len];
+                // `len >= 0`, so `min(len)` preserves all negative error codes.
+                let read = opaque.read_packet.as_mut().unwrap()(&mut opaque.data, buf).min(len);
+                if read > 0 {
+                    unsafe {
+                        ptr::copy_nonoverlapping(opaque.read_buf.as_ptr(), data, read as usize);
+                    }
+                }
+                read
             }
             #[cfg(not(feature = "ffmpeg7"))]
             unsafe extern "C" fn write_c(opaque: *mut c_void, data: *mut u8, len: i32) -> i32 {
@@ -164,17 +185,21 @@ impl AVIOContextCustom {
 
         let mut opaque = Box::new(Opaque {
             data,
+            read_buf: Vec::new(),
             read_packet,
             write_packet,
             seek,
         });
+
+        let buffer_size =
+            i32::try_from(buffer.len()).expect("AVIOContextCustom buffer length exceeds i32::MAX");
 
         // After reading the implementation, avio_alloc_context only fails on no
         // memory.
         let context = unsafe {
             ffi::avio_alloc_context(
                 buffer.as_mut_ptr(),
-                buffer.len as _,
+                buffer_size,
                 if write_flag { 1 } else { 0 },
                 &mut *opaque as *mut _ as _,
                 read_packet_c,
@@ -295,5 +320,124 @@ mod test {
         assert!(inputs.contains(&"file"));
         assert!(inputs.contains(&"http"));
         assert!(inputs.contains(&"async"));
+    }
+
+    #[test]
+    fn test_custom_read_zeroes_buffer_before_callback() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let saw_all_zero = Arc::new(AtomicBool::new(false));
+        let saw_flag = Arc::clone(&saw_all_zero);
+        let mut mem = AVMem::new(64);
+        unsafe { ptr::write_bytes(mem.as_mut_ptr(), 0xAA, 64) };
+        let mut ctx = AVIOContextCustom::alloc_context(
+            mem,
+            false,
+            Vec::new(),
+            Some(Box::new(move |_, buf| {
+                saw_flag.store(buf.iter().all(|&b| b == 0), Ordering::SeqCst);
+                ffi::AVERROR_EOF
+            })),
+            None,
+            None,
+        );
+        let mut dst = [0u8; 32];
+        let ret = unsafe { ffi::avio_read(ctx.as_mut_ptr(), dst.as_mut_ptr(), dst.len() as i32) };
+        assert_eq!(ret, ffi::AVERROR_EOF);
+        assert!(
+            saw_all_zero.load(Ordering::SeqCst),
+            "read callback received non-zero bytes"
+        );
+    }
+
+    #[test]
+    fn test_custom_read_clamps_return_and_preserves_errors() {
+        let ctx = AVIOContextCustom::alloc_context(
+            AVMem::new(64),
+            false,
+            Vec::new(),
+            Some(Box::new(|_, buf| {
+                buf.fill(0x55);
+                i32::MAX
+            })),
+            None,
+            None,
+        );
+        let read_fn = ctx.read_packet.unwrap();
+        let mut buf = [0xAAu8; 32];
+        let ret = unsafe { read_fn(ctx.opaque, buf.as_mut_ptr(), buf.len() as i32) };
+        assert_eq!(ret, 32);
+
+        assert_eq!(
+            unsafe { read_fn(ctx.opaque, buf.as_mut_ptr(), -1) },
+            ffi::AVERROR(ffi::EINVAL)
+        );
+        assert_eq!(
+            unsafe { read_fn(ctx.opaque, ptr::null_mut(), 8) },
+            ffi::AVERROR(ffi::EINVAL)
+        );
+        assert_eq!(unsafe { read_fn(ctx.opaque, ptr::null_mut(), 0) }, 0);
+
+        let err_ctx = AVIOContextCustom::alloc_context(
+            AVMem::new(64),
+            false,
+            Vec::new(),
+            Some(Box::new(|_, _| ffi::AVERROR_EOF)),
+            None,
+            None,
+        );
+        let err_read_fn = err_ctx.read_packet.unwrap();
+        buf.fill(0xCC);
+        assert_eq!(
+            unsafe { err_read_fn(err_ctx.opaque, buf.as_mut_ptr(), buf.len() as i32) },
+            ffi::AVERROR_EOF
+        );
+        assert!(buf.iter().all(|&b| b == 0xCC));
+    }
+
+    #[test]
+    fn test_custom_read_preserves_seekback_cache_at_eof() {
+        let payload = [0x3Cu8; 64];
+        let mut sent = false;
+        let mut ctx = AVIOContextCustom::alloc_context(
+            AVMem::new(64),
+            false,
+            Vec::new(),
+            Some(Box::new(move |_, buf| {
+                if sent {
+                    ffi::AVERROR_EOF
+                } else {
+                    sent = true;
+                    buf[..payload.len()].copy_from_slice(&payload);
+                    payload.len() as i32
+                }
+            })),
+            None,
+            None,
+        );
+        let mut first = [0u8; 64];
+        assert_eq!(
+            unsafe { ffi::avio_read(ctx.as_mut_ptr(), first.as_mut_ptr(), 64) },
+            64
+        );
+        assert_eq!(first, payload);
+        let mut extra = [0u8; 1];
+        assert_eq!(
+            unsafe { ffi::avio_read(ctx.as_mut_ptr(), extra.as_mut_ptr(), 1) },
+            ffi::AVERROR_EOF
+        );
+        assert_eq!(
+            unsafe { ffi::avio_seek(ctx.as_mut_ptr(), 0, ffi::SEEK_SET as i32) },
+            0
+        );
+        let mut reread = [0u8; 64];
+        assert_eq!(
+            unsafe { ffi::avio_read(ctx.as_mut_ptr(), reread.as_mut_ptr(), 64) },
+            64
+        );
+        assert_eq!(reread, payload);
     }
 }

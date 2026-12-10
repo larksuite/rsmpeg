@@ -29,6 +29,13 @@ impl AVIOContextContainer {
             Self::Custom(ctx) => ctx.as_mut_ptr(),
         }
     }
+
+    pub(crate) fn as_mut_data(&mut self) -> Option<&mut Vec<u8>> {
+        match self {
+            Self::Url(_) => None,
+            Self::Custom(ctx) => Some(ctx.as_mut_data()),
+        }
+    }
 }
 
 wrap! {
@@ -139,6 +146,11 @@ impl AVFormatContextInput {
     /// For more advanced configuration, see [`Self::builder`].
     pub fn from_io_context(io_context: AVIOContextContainer) -> Result<Self> {
         Self::builder().io_context(io_context).open()
+    }
+
+    /// Borrow the callback data attached to a custom [`AVIOContext`], if any.
+    pub fn custom_io_data_mut(&mut self) -> Option<&mut Vec<u8>> {
+        self.io_context.as_mut()?.as_mut_data()
     }
 
     /// Dump [`ffi::AVFormatContext`]'s info in the "FFmpeg" way.
@@ -295,6 +307,11 @@ impl AVFormatContextOutput {
     /// file. Give it an [`AVIOContext`] if you want custom IO.
     pub fn create(filename: &CStr) -> Result<Self> {
         Self::builder().filename(filename).build()
+    }
+
+    /// Borrow the callback data attached to a custom [`AVIOContext`], if any.
+    pub fn custom_io_data_mut(&mut self) -> Option<&mut Vec<u8>> {
+        self.io_context.as_mut()?.as_mut_data()
     }
 }
 
@@ -710,6 +727,31 @@ mod test {
         assert!(!inputs.is_empty());
         assert!(inputs.contains(&"mpeg".to_string()));
         assert!(inputs.contains(&"asf".to_string()));
+    }
+
+    #[test]
+    fn test_output_custom_io_data_mut() {
+        use crate::avutil::AVMem;
+
+        let io =
+            AVIOContextCustom::alloc_context(AVMem::new(64), true, vec![1, 2, 3], None, None, None);
+        let mut out = AVFormatContextOutput::builder()
+            .format_name(c"null")
+            .io_context(AVIOContextContainer::Custom(io))
+            .build()
+            .unwrap();
+        // `null` muxer sets `AVFMT_NOFILE`, so it does not attach the IO context.
+        assert!(out.custom_io_data_mut().is_none());
+
+        let io =
+            AVIOContextCustom::alloc_context(AVMem::new(64), true, vec![1, 2, 3], None, None, None);
+        let mut out = AVFormatContextOutput::builder()
+            .format_name(c"mpeg")
+            .io_context(AVIOContextContainer::Custom(io))
+            .build()
+            .unwrap();
+        let data = std::mem::take(out.custom_io_data_mut().unwrap());
+        assert_eq!(data, vec![1, 2, 3]);
     }
 
     #[test]
