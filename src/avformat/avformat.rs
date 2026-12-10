@@ -528,11 +528,11 @@ impl AVInputFormat {
         unsafe { CStr::from_ptr(self.name) }
     }
 
-    /// Descriptive name for the format, meant to be more human-readable
-    /// than name. You should use the NULL_IF_CONFIG_SMALL() macro
-    /// to define it.
-    pub fn long_name(&self) -> &CStr {
-        unsafe { CStr::from_ptr(self.long_name) }
+    /// Descriptive name for the format, or `None` when FFmpeg omits it.
+    pub fn long_name(&self) -> Option<&CStr> {
+        self.long_name
+            .upgrade()
+            .map(|x| unsafe { CStr::from_ptr(x.as_ptr()) })
     }
 }
 
@@ -583,11 +583,11 @@ impl AVOutputFormat {
         unsafe { CStr::from_ptr(self.name) }
     }
 
-    /// Descriptive name for the format, meant to be more human-readable
-    /// than name. You should use the NULL_IF_CONFIG_SMALL() macro
-    /// to define it.
-    pub fn long_name(&self) -> &CStr {
-        unsafe { CStr::from_ptr(self.long_name) }
+    /// Descriptive name for the format, or `None` when FFmpeg omits it.
+    pub fn long_name(&self) -> Option<&CStr> {
+        self.long_name
+            .upgrade()
+            .map(|x| unsafe { CStr::from_ptr(x.as_ptr()) })
     }
 }
 
@@ -688,13 +688,16 @@ mod test {
     fn test_find_input_format() {
         let name = c"mpeg";
         let filter_ref = AVInputFormat::find(name).unwrap();
-        assert_eq!(filter_ref.long_name(), c"MPEG-PS (MPEG-2 Program Stream)");
+        assert_eq!(
+            filter_ref.long_name(),
+            Some(c"MPEG-PS (MPEG-2 Program Stream)")
+        );
 
         let name = c"asf";
         let filter_ref = AVInputFormat::find(name).unwrap();
         assert_eq!(
             filter_ref.long_name(),
-            c"ASF (Advanced / Active Streaming Format)"
+            Some(c"ASF (Advanced / Active Streaming Format)")
         );
 
         let name = c"__random__";
@@ -710,6 +713,21 @@ mod test {
         assert!(!inputs.is_empty());
         assert!(inputs.contains(&"mpeg".to_string()));
         assert!(inputs.contains(&"asf".to_string()));
+    }
+
+    #[test]
+    fn test_format_null_long_name() {
+        let mut raw_in: ffi::AVInputFormat = unsafe { std::mem::zeroed() };
+        let input_fmt = unsafe { AVInputFormatRef::from_raw(NonNull::from(&mut raw_in)) };
+        assert_eq!(input_fmt.long_name(), None);
+
+        let mut raw_out: ffi::AVOutputFormat = unsafe { std::mem::zeroed() };
+        let output_fmt = unsafe { AVOutputFormatRef::from_raw(NonNull::from(&mut raw_out)) };
+        assert_eq!(output_fmt.long_name(), None);
+
+        raw_out.long_name = c"example".as_ptr();
+        let output_fmt = unsafe { AVOutputFormatRef::from_raw(NonNull::from(&mut raw_out)) };
+        assert_eq!(output_fmt.long_name(), Some(c"example"));
     }
 
     #[test]
