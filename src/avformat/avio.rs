@@ -45,11 +45,11 @@ impl AVIOContextURL {
         let mut dummy_options = None;
         let options = options.unwrap_or(&mut dummy_options);
         let mut options_ptr = options
-            .as_mut()
-            .map(|x| x.as_mut_ptr())
+            .take()
+            .map(|x| x.into_raw().as_ptr())
             .unwrap_or_else(ptr::null_mut);
 
-        unsafe {
+        let ret = unsafe {
             ffi::avio_open2(
                 &mut io_context,
                 url.as_ptr(),
@@ -57,15 +57,15 @@ impl AVIOContextURL {
                 ptr::null(),
                 &mut options_ptr,
             )
-        }
-        .upgrade()?;
+        };
 
-        // Forget the old options since it's ownership is transferred.
-        let mut new_options = options_ptr
+        // Adopt the written-back pointer before checking `ret` because
+        // `avio_open2` may free or replace `*options` even on error.
+        *options = options_ptr
             .upgrade()
             .map(|x| unsafe { AVDictionary::from_raw(x) });
-        std::mem::swap(options, &mut new_options);
-        std::mem::forget(new_options);
+
+        ret.upgrade()?;
 
         Ok(Self(unsafe {
             AVIOContext::from_raw(NonNull::new(io_context).unwrap())
@@ -295,5 +295,32 @@ mod test {
         assert!(inputs.contains(&"file"));
         assert!(inputs.contains(&"http"));
         assert!(inputs.contains(&"async"));
+    }
+
+    #[test]
+    fn test_open_error_adopts_rewritten_options() {
+        let mut opts = Some(AVDictionary::new(c"rw_timeout", c"1000", 0));
+        let res = AVIOContextURL::open(
+            c"/nonexistent_rsmpeg_test_path",
+            ffi::AVIO_FLAG_READ,
+            Some(&mut opts),
+        );
+        assert!(res.is_err());
+        assert!(opts.is_none());
+
+        let mut opts =
+            Some(AVDictionary::new(c"rw_timeout", c"1000", 0).set(c"unknown_opt", c"1", 0));
+        let res = AVIOContextURL::open(
+            c"/nonexistent_rsmpeg_test_path",
+            ffi::AVIO_FLAG_READ,
+            Some(&mut opts),
+        );
+        assert!(res.is_err());
+        let remaining = opts.unwrap();
+        assert!(remaining.get(c"rw_timeout", None, 0).is_none());
+        assert_eq!(
+            remaining.get(c"unknown_opt", None, 0).unwrap().value(),
+            c"1"
+        );
     }
 }

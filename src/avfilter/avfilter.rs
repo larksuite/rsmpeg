@@ -33,18 +33,19 @@ impl AVFilterContext {
     /// Initialize a filter with the supplied dictionary of options.
     pub fn init_dict(&mut self, options: &mut Option<AVDictionary>) -> Result<()> {
         let mut options_ptr = options
-            .as_mut()
-            .map(|x| x.as_mut_ptr())
+            .take()
+            .map(|x| x.into_raw().as_ptr())
             .unwrap_or_else(std::ptr::null_mut);
 
-        unsafe { ffi::avfilter_init_dict(self.as_mut_ptr(), &mut options_ptr) }.upgrade()?;
+        let ret = unsafe { ffi::avfilter_init_dict(self.as_mut_ptr(), &mut options_ptr) };
 
-        // Forget the old options since it's ownership is transferred.
-        let mut new_options = options_ptr
+        // Adopt the written-back pointer before checking `ret` because
+        // `avfilter_init_dict` may free or replace `*options` even on error.
+        *options = options_ptr
             .upgrade()
             .map(|x| unsafe { AVDictionary::from_raw(x) });
-        std::mem::swap(options, &mut new_options);
-        new_options.map(|x| x.into_raw());
+
+        ret.upgrade()?;
 
         Ok(())
     }
@@ -448,5 +449,31 @@ impl Drop for AVFilterGraph {
         unsafe {
             ffi::avfilter_graph_free(&mut filter_graph);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_init_dict_error_adopts_rewritten_options() {
+        let graph = AVFilterGraph::new();
+        let filter = AVFilter::get_by_name(c"buffer").unwrap();
+
+        let mut ctx = graph.alloc_filter_context(&filter, c"in_empty").unwrap();
+        let mut opts = Some(AVDictionary::new(c"width", c"64", 0));
+        assert!(ctx.init_dict(&mut opts).is_err());
+        assert!(opts.is_none());
+
+        let mut ctx = graph.alloc_filter_context(&filter, c"in_rem").unwrap();
+        let mut opts = Some(AVDictionary::new(c"width", c"64", 0).set(c"unknown_opt", c"1", 0));
+        assert!(ctx.init_dict(&mut opts).is_err());
+        let remaining = opts.unwrap();
+        assert!(remaining.get(c"width", None, 0).is_none());
+        assert_eq!(
+            remaining.get(c"unknown_opt", None, 0).unwrap().value(),
+            c"1"
+        );
     }
 }
