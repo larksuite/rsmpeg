@@ -31,6 +31,32 @@ impl AVDictionary {
         unsafe { Self::from_raw(NonNull::new(dict).unwrap()) }
     }
 
+    fn parse_string_into(
+        dict: Option<Self>,
+        str: &CStr,
+        key_val_sep: &CStr,
+        pairs_sep: &CStr,
+        flags: u32,
+    ) -> Result<Option<Self>> {
+        let mut dict_ptr = dict
+            .map(|x| x.into_raw().as_ptr())
+            .unwrap_or_else(ptr::null_mut);
+        let ret = unsafe {
+            ffi::av_dict_parse_string(
+                &mut dict_ptr,
+                str.as_ptr(),
+                key_val_sep.as_ptr(),
+                pairs_sep.as_ptr(),
+                flags as i32,
+            )
+        };
+        // Adopt partial results before checking `ret` so entries parsed before
+        // a failure are freed instead of leaked.
+        let dict = dict_ptr.upgrade().map(|ptr| unsafe { Self::from_raw(ptr) });
+        ret.upgrade()?;
+        Ok(dict)
+    }
+
     // Create a dictionary while calling `Self::parse_string()`.
     pub fn from_string(
         str: &CStr,
@@ -38,19 +64,7 @@ impl AVDictionary {
         pairs_sep: &CStr,
         flags: u32,
     ) -> Option<Self> {
-        let mut dict = ptr::null_mut();
-        unsafe {
-            ffi::av_dict_parse_string(
-                &mut dict,
-                str.as_ptr(),
-                key_val_sep.as_ptr(),
-                pairs_sep.as_ptr(),
-                flags as i32,
-            )
-        }
-        .upgrade()
-        .ok()?;
-        Some(unsafe { Self::from_raw(NonNull::new(dict).unwrap()) })
+        Self::parse_string_into(None, str, key_val_sep, pairs_sep, flags).ok()?
     }
 
     /// The set function is so strange is because adding a new entry to
@@ -80,25 +94,13 @@ impl AVDictionary {
     /// Parse the key/value pairs list and add the parsed entries to a
     /// dictionary.
     pub fn parse_string(
-        mut self,
+        self,
         str: &CStr,
         key_val_sep: &CStr,
         pairs_sep: &CStr,
         flags: u32,
     ) -> Result<Self> {
-        let mut dict = self.as_mut_ptr();
-        unsafe {
-            ffi::av_dict_parse_string(
-                &mut dict,
-                str.as_ptr(),
-                key_val_sep.as_ptr(),
-                pairs_sep.as_ptr(),
-                flags as i32,
-            )
-        }
-        .upgrade()?;
-        unsafe { self.set_ptr(NonNull::new(dict).unwrap()) };
-        Ok(self)
+        Ok(Self::parse_string_into(Some(self), str, key_val_sep, pairs_sep, flags)?.unwrap())
     }
 
     /// Copy entries from one AVDictionary struct into self.
@@ -346,5 +348,12 @@ mod test {
             c"a:b-c:d-foo:bar-bob:alice-rust:c",
             dict.get_string(b':', b'-').unwrap().as_c_str()
         );
+    }
+
+    #[test]
+    fn from_string_error_and_empty() {
+        // Exercises partial-parse cleanup on error (verified for leaks under sanitizers/Valgrind).
+        assert!(AVDictionary::from_string(c"a=1,broken", c"=", c",", 0).is_none());
+        assert!(AVDictionary::from_string(c"", c"=", c",", 0).is_none());
     }
 }

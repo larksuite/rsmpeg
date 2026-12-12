@@ -161,21 +161,18 @@ impl AVCodecContext {
     ///
     /// Note: Always call this function before using decoding routines, such as [`Self::receive_frame()`].
     pub fn open(&mut self, dict: Option<AVDictionary>) -> Result<Option<AVDictionary>> {
-        if let Some(mut dict) = dict {
-            let dict_ptr = {
-                // Doesn't use into_raw or we will drop the dict when error occurs.
-                let mut dict_ptr = dict.as_mut_ptr();
-                unsafe {
-                    ffi::avcodec_open2(self.as_mut_ptr(), ptr::null_mut(), &mut dict_ptr as *mut _)
-                }
-                .upgrade()?;
-                dict_ptr
+        if let Some(dict) = dict {
+            let mut dict_ptr = dict.into_raw().as_ptr();
+            let ret = unsafe {
+                ffi::avcodec_open2(self.as_mut_ptr(), ptr::null_mut(), &mut dict_ptr as *mut _)
             };
-            // If no error, dict's inner pointer is dangling, here we manually drop it by using into_raw().
-            let _ = dict.into_raw();
-            Ok(dict_ptr
+            // Adopt the written-back pointer before checking `ret` because
+            // `avcodec_open2` may free or replace `*options` even on error.
+            let remaining = dict_ptr
                 .upgrade()
-                .map(|dict_ptr| unsafe { AVDictionary::from_raw(dict_ptr) }))
+                .map(|dict_ptr| unsafe { AVDictionary::from_raw(dict_ptr) });
+            ret.upgrade()?;
+            Ok(remaining)
         } else {
             unsafe { ffi::avcodec_open2(self.as_mut_ptr(), ptr::null_mut(), ptr::null_mut()) }
                 .upgrade()?;
@@ -495,6 +492,18 @@ mod tests {
             }
             println!("codec: {:?}: {:?}", codec.name(), codec.long_name());
         }
+    }
+
+    #[test]
+    fn test_open_error_adopts_rewritten_dict() {
+        let codec = AVCodec::find_encoder_by_name(c"mpeg1video").unwrap();
+        let mut ctx = AVCodecContext::new(&codec);
+        let opts = AVDictionary::new(c"b", c"100000", 0);
+        assert!(ctx.open(Some(opts)).is_err());
+
+        let mut ctx = AVCodecContext::new(&codec);
+        let opts = AVDictionary::new(c"unknown_opt", c"1", 0);
+        assert!(ctx.open(Some(opts)).is_err());
     }
 
     #[test]
