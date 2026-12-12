@@ -123,12 +123,12 @@ pub fn sample_fmt_is_planar(sample_fmt: AVSampleFormat) -> bool {
 // audio data.
 wrap! {
     AVSamples: Box<[u8]>,
-    audio_data: Box<[*mut u8]> = Vec::new().into_boxed_slice(),
-    linesize: i32 = 0,
-    nb_channels: i32 = 0,
-    nb_samples: i32 = 0,
-    sample_fmt: AVSampleFormat = ffi::AV_SAMPLE_FMT_NONE,
-    align: i32 = 0,
+    pub audio_data: Box<[*mut u8]> = Vec::new().into_boxed_slice(),
+    pub linesize: i32 = 0,
+    pub nb_channels: i32 = 0,
+    pub nb_samples: i32 = 0,
+    pub sample_fmt: AVSampleFormat = ffi::AV_SAMPLE_FMT_NONE,
+    pub align: i32 = 0,
 }
 
 impl AVSamples {
