@@ -53,9 +53,11 @@ impl AVCodec {
         unsafe { CStr::from_ptr(self.name) }
     }
 
-    /// Get descriptive name for the codec.
-    pub fn long_name(&self) -> &CStr {
-        unsafe { CStr::from_ptr(self.long_name) }
+    /// Get descriptive name for the codec, or `None` when FFmpeg omits it.
+    pub fn long_name(&self) -> Option<&CStr> {
+        self.long_name
+            .upgrade()
+            .map(|x| unsafe { CStr::from_ptr(x.as_ptr()) })
     }
 
     /// Iterate over all registered codecs.
@@ -479,14 +481,14 @@ mod tests {
             if codec.name() == c"h264" {
                 assert_eq!(
                     codec.long_name(),
-                    c"H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10"
+                    Some(c"H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10")
                 );
             }
             if codec.name() == c"vnull" {
-                assert_eq!(codec.long_name(), c"null video");
+                assert_eq!(codec.long_name(), Some(c"null video"));
             }
             if codec.name() == c"anull" {
-                assert_eq!(codec.long_name(), c"null audio");
+                assert_eq!(codec.long_name(), Some(c"null audio"));
             }
             println!("codec: {:?}: {:?}", codec.name(), codec.long_name());
         }
@@ -502,5 +504,12 @@ mod tests {
         let mut ctx = AVCodecContext::new(&codec);
         let opts = AVDictionary::new(c"unknown_opt", c"1", 0);
         assert!(ctx.open(Some(opts)).is_err());
+    }
+
+    #[test]
+    fn test_codec_null_long_name() {
+        let mut raw: ffi::AVCodec = unsafe { std::mem::zeroed() };
+        let codec = unsafe { AVCodecRef::from_raw(NonNull::from(&mut raw)) };
+        assert_eq!(codec.long_name(), None);
     }
 }
